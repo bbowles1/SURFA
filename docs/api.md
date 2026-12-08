@@ -23,3 +23,9 @@ A set of functions for finding and formatting uORF regions from FASTA data.
 This library also provides a set of tools for exporting sequences from the database as a JSON structure. This feature is still in development, with JSON output format subject to change.
 
 ::: surfa.json_converter
+
+## VCF Utilities
+
+Utilities for intersecting a VCF with a pre-built uORF database and writing annotated VCF records.
+
+::: surfa.vcf_utils

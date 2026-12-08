@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 
 """
 surfa — command-line interface.
@@ -11,11 +10,11 @@ Sub-parsers must contain register() and run() definitions.
 from __future__ import annotations
 
 import argparse
-import sys
 import logging
 import os
+import sys
 
-from surfa.commands import build, query
+from surfa.commands import annotate, build, export, query
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -64,6 +63,8 @@ def make_parser() -> argparse.ArgumentParser:
 
     build.register(subparsers, parents=[global_parser])
     query.register(subparsers, parents=[global_parser])
+    export.register(subparsers, parents=[global_parser])
+    annotate.register(subparsers, parents=[global_parser])
 
     return parser
 

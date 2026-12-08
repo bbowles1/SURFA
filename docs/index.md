@@ -136,3 +136,45 @@ surfa query \
     --transcript ENST00000504921.7 \
     --output /data/uorfs.json
 ```
+
+
+## surfa annotate
+
+Annotate a VCF against a pre-built uORF database. The output VCF contains only
+records whose REF span overlaps at least one uORF, with SURFA annotations added to
+the INFO column. Specific annotate options are available via `surfa annotate --help.`
+
+**Arguments**
+
+| Argument | Description |
+|----------|-------------|
+| --db <FILE> | Path to uorfs.db (created using surfa build command). |
+| --vcf <FILE> | Input VCF, either plain text or gzipped. |
+| --output <FILE> | Output VCF file name. Defaults to `annotated.vcf`. |
+| --split-multiallelic | Decompose multi-allelic records into one biallelic output record per ALT. |
+
+By default, multi-allelic records stay intact and the SURFA INFO fields are written
+as per-ALT (`Number=A`) arrays. Use `--split-multiallelic` to emit one biallelic output
+record per ALT instead; this mode uses bundled bcftools to remap genotype/FORMAT allele
+indices.
+
+The following INFO fields are added to retained records:
+
+| INFO field | Description |
+|------------|-------------|
+| SURFA_UORF_ID | uORF identifiers overlapping each ALT allele. |
+| SURFA_TRANSCRIPT | Parent transcript identifiers for each ALT allele. |
+| SURFA_GENE | Parent gene symbols for each ALT allele. |
+| SURFA_UORF_DETAIL | Per-ALT uORF detail: `id|start_codon|stop_codon|frame|location|CDS_frame_status|overlap_bp|genomic_segments`. |
+
+Within one ALT value, multiple uORFs are separated with `&`; for
+`SURFA_UORF_DETAIL`, whole per-uORF details are separated with `~`.
+
+**Example Annotation**
+
+```
+surfa annotate \
+    --db /data/uorfs.db \
+    --vcf /data/variants.vcf.gz \
+    --output /data/variants.annotated.vcf
+```
