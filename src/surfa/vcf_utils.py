@@ -34,6 +34,7 @@ __all__ = [
     "annotate_vcf",
     "collect_uorf_hits",
     "ensure_tabix_vcf",
+    "interpret_variant",
     "load_uorf_segments",
 ]
 
@@ -56,6 +57,10 @@ class UorfSegment:
     :param uorf_location: ``UTR_only`` or ``CDS_overlap``.
     :param cds_frame_status: ``in-frame`` or ``out-frame`` relative to the CDS.
     :param uorf_length: uORF length in nucleotides.
+    :param uorf_fasta: RNA sequence of the whole uORF in transcript 5'->3'
+        orientation, identical for every segment of the same uORF.
+    :param uorf_offset: Offset within *uorf_fasta* of this segment's 5'-most base
+        in transcript orientation. On the ``-`` strand that base is ``end``.
     """
 
     chrom: str
@@ -72,6 +77,8 @@ class UorfSegment:
     uorf_location: str
     cds_frame_status: str
     uorf_length: int
+    uorf_fasta: str
+    uorf_offset: int
 
 
 class _ChromIntervalIndex:
@@ -195,6 +202,8 @@ def _segments_for_uorf(
 
     concat_start, concat_stop = concat_interval
     segments: list[UorfSegment] = []
+    rel_start = _as_int(uorf["rel_start_pos"])
+    uorf_fasta = uorf["uORF_FASTA"]
 
     for exon in utr_rows:
         exon_rel_start = _as_int(exon["rel_start"])
@@ -207,6 +216,14 @@ def _segments_for_uorf(
         # Concatenated exon sequence is always in the forward genomic orientation.
         genomic_start = _as_int(exon["start"]) + (overlap_start - exon_rel_start)
         genomic_end = _as_int(exon["start"]) + (overlap_stop - exon_rel_start) - 1
+
+        # Offset of this segment's 5'-most transcript base within the uORF FASTA.
+        # On the negative strand transcript order runs opposite to the genome, so
+        # that base is `genomic_end` and its transcript index is mirrored.
+        if transcript["strand"] == "+":
+            uorf_offset = overlap_start - rel_start
+        else:
+            uorf_offset = (total_length - overlap_stop) - rel_start
 
         segments.append(
             UorfSegment(
@@ -224,6 +241,8 @@ def _segments_for_uorf(
                 uorf_location=uorf["uorf_location"],
                 cds_frame_status=uorf["CDS_frame_status"],
                 uorf_length=_as_int(uorf["uorf_length"]),
+                uorf_fasta=uorf_fasta,
+                uorf_offset=uorf_offset,
             )
         )
 
@@ -269,7 +288,8 @@ def load_uorf_segments(db_path: str) -> dict[str, list[UorfSegment]]:
         for uorf in conn.execute(
             """
             SELECT uorf_id, transcript, rel_start_pos, rel_stop_pos, start_codon,
-                   stop_codon, frame, uorf_location, CDS_frame_status, uorf_length
+                   stop_codon, frame, uorf_location, CDS_frame_status, uorf_length,
+                   uORF_FASTA
             FROM uorfs
             """
         ):
@@ -363,6 +383,68 @@ def _record_span(record: pysam.VariantRecord) -> tuple[int, int]:
     return start, end
 
 
+def _uorf_offset_for_pos(segment: UorfSegment, pos: int) -> int:
+    """Return the offset within ``uorf_fasta`` for 1-based genomic position *pos*.
+
+    The uORF FASTA is in transcript 5'->3' orientation, so on the negative strand
+    transcript order runs from ``segment.end`` towards ``segment.start``.
+
+    :param segment: uORF segment containing *pos*.
+    :type segment: UorfSegment
+    :param pos: 1-based inclusive genomic position.
+    :type pos: int
+    :return: 0-based offset into ``segment.uorf_fasta``.
+    :rtype: int
+    """
+
+    if segment.strand == "+":
+        return segment.uorf_offset + (pos - segment.start)
+    return segment.uorf_offset + (segment.end - pos)
+
+
+def interpret_variant(
+    record: pysam.VariantRecord,
+    alt: str,
+    segments: list[UorfSegment],
+    uorf_fasta: str,
+) -> str | None:
+    """Interpret the effect of one ALT allele on one overlapping uORF.
+
+    This is the integration point for consequence prediction. It is called from
+    :func:`_find_uorf_hits` once per ALT allele/uORF pair, after the REF-span overlap
+    has been established, so *segments* contains every genomic segment of that uORF.
+
+    Coordinate notes for implementations:
+
+    * ``uorf_fasta`` is RNA (``U``) in transcript 5'->3' orientation, while
+      ``record.ref``/``alt`` are DNA (``T``) in forward genomic orientation.
+    * Use :func:`_uorf_offset_for_pos` to map a genomic position into
+      ``uorf_fasta``.
+    * On the negative strand, reverse-complement allele strings before comparing
+      them with ``uorf_fasta``.
+    * VCF indels include an anchor base; trim the shared prefix/suffix per ALT
+      before applying the edit.
+    * Return ``None`` to omit the consequence from ``SURFA_CONSEQUENCE`` for this
+      hit.
+
+    TODO: Implement the consequence logic. The current stub returns ``None`` so
+    that existing ``annotate`` output is unchanged until prediction is added.
+
+    :param record: Variant record being annotated.
+    :type record: pysam.VariantRecord
+    :param alt: ALT allele string for this hit.
+    :type alt: str
+    :param segments: Genomic segments occupied by the uORF.
+    :type segments: list[UorfSegment]
+    :param uorf_fasta: RNA sequence of the uORF.
+    :type uorf_fasta: str
+    :return: Consequence string, or ``None`` for no prediction.
+    :rtype: str | None
+    """
+
+    return None
+
+
 def _find_uorf_hits(
     record: pysam.VariantRecord,
     index: dict[str, _ChromIntervalIndex],
@@ -418,6 +500,7 @@ def _find_uorf_hits(
                 "uorf_length": segment.uorf_length,
                 "overlap_bp": 0,
                 "overlap_segments": [],
+                "segments": [],
             },
         )
         hit["overlap_bp"] += overlap_bp
@@ -425,6 +508,7 @@ def _find_uorf_hits(
             f"{segment.chrom}:{max(variant_start, segment.start)}-"
             f"{min(variant_end, segment.end)}"
         )
+        hit["segments"].append(segment)
 
     base_hits = sorted(hits_by_uorf.values(), key=lambda hit: hit["uorf_id"])
     for hit in base_hits:
@@ -439,6 +523,12 @@ def _find_uorf_hits(
             hit = dict(base_hit)
             hit["alt_index"] = alt_index
             hit["alt"] = alt
+            hit["consequence"] = interpret_variant(
+                record,
+                alt,
+                hit["segments"],
+                hit["segments"][0].uorf_fasta,
+            )
             hits.append(hit)
 
     return hits
@@ -532,7 +622,12 @@ def _per_alt_values(record: pysam.VariantRecord, hits: list[dict], key: str) -> 
         elif key == "detail":
             values.append("~".join(_format_hit_detail(hit) for hit in alt_hits))
         else:
-            values.append("&".join(str(hit[key]) for hit in alt_hits))
+            values.append(
+                "&".join(
+                    "." if hit.get(key) is None else str(hit[key])
+                    for hit in alt_hits
+                )
+            )
     return tuple(values)
 
 
@@ -573,7 +668,7 @@ def _annotate_vcf_records(vcf_path: str, db_path: str, output_path: str) -> int:
     chrom_aliases = _build_chrom_aliases(index.keys())
 
     vcf_in = pysam.VariantFile(vcf_path)
-    logger.debug(f"Annotating input variant file with {sum(1 for _ in vcf_in.fetch())} rows.")
+    logger.debug("Annotating input variant file %s.", vcf_path)
     # Records keep a reference to the input header, so new INFO fields must be added
     # there (rather than to a detached copy) before setting record.info below.
     header = vcf_in.header
@@ -594,6 +689,10 @@ def _annotate_vcf_records(vcf_path: str, db_path: str, output_path: str) -> int:
         'Description="Per-ALT uORF detail: id|start_codon|stop_codon|frame|'
         'location|CDS_frame_status|overlap_bp|genomic_segments">'
     )
+    header.add_line(
+        "##INFO=<ID=SURFA_CONSEQUENCE,Number=A,Type=String,"
+        'Description="Per-ALT predicted consequence for each overlapping uORF">'
+    )
 
     output_path = os.fspath(output_path)
     vcf_out = pysam.VariantFile(output_path, "w", header=header)
@@ -606,6 +705,9 @@ def _annotate_vcf_records(vcf_path: str, db_path: str, output_path: str) -> int:
             )
             record.info["SURFA_GENE"] = _per_alt_values(record, hits, "gene_name")
             record.info["SURFA_UORF_DETAIL"] = _per_alt_values(record, hits, "detail")
+            consequence_values = _per_alt_values(record, hits, "consequence")
+            if any(value != "." for value in consequence_values):
+                record.info["SURFA_CONSEQUENCE"] = consequence_values
             vcf_out.write(record)
             written += 1
     finally:
@@ -645,6 +747,8 @@ def annotate_vcf(
     * ``SURFA_GENE``: parent gene symbols.
     * ``SURFA_UORF_DETAIL``: compact per-uORF details, with ``|`` separating fields
       and ``&`` separating genomic overlap segments.
+    * ``SURFA_CONSEQUENCE``: per-ALT predicted consequence (written only when
+      :func:`interpret_variant` returns a value).
 
     :param vcf_path: Path to the input VCF.
     :type vcf_path: str
